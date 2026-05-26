@@ -1,0 +1,743 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Reactor Simulator</title>
+    <style>
+        :root {
+            --bg: #fbfbfb;
+            --grid: #b5b5b5;
+            --body: #111111;
+        }
+
+        html,
+        body {
+            width: 100%;
+            height: 100%;
+            margin: 0;
+        }
+
+        body {
+            background: radial-gradient(circle at 20% 10%, #ffffff, var(--bg));
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+
+        #stage {
+            width: 100vw;
+            height: 100vh;
+            display: block;
+        }
+
+        #native-note {
+            position: fixed;
+            top: 12px;
+            left: 12px;
+            z-index: 10;
+            max-width: 560px;
+            padding: 10px 12px;
+            border: 1px solid #b8c4d6;
+            border-radius: 8px;
+            background: rgba(255, 255, 255, 0.94);
+            color: #0b1f3a;
+            font-size: 13px;
+            line-height: 1.35;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+        }
+
+        #native-note code {
+            font-family: Menlo, Monaco, Consolas, monospace;
+            font-size: 12px;
+            color: #133c7a;
+        }
+    </style>
+</head>
+<body>
+    <canvas id="stage"></canvas>
+
+    <script>
+        //const COLS = 10; const ROWS = 10;
+        const COLS = 50; const ROWS = 25;
+
+        //               PI_3_OVER_2
+        //                   |
+        //     PI_5_OVER_4 \ | / PI_7_OVER_4
+        //                  \|/
+        //          PI ------+------ TWO_PI, 0
+        //                  /|\
+        //     PI_3_OVER_4 / | \ PI_OVER_4
+        //                   |
+        //               PI_OVER_2
+        //
+        const PI = Math.PI;
+        const TWO_PI = PI * 2;
+        const PI_OVER_4 = PI / 4;
+        const PI_OVER_2 = PI / 2;
+        const PI_3_OVER_4 = (3 * PI) / 4;
+        const PI_5_OVER_4 = (5 * PI) / 4;
+        const PI_3_OVER_2 = (3 * PI) / 2;
+        const PI_7_OVER_4 = (7 * PI) / 4;
+
+        const TEMP_NORMAL = 20.0;
+        const TEMP_ELEVATED = 100.0;
+        const TEMP_VOID = 300.0;
+
+        const MAX_PARTICLES = 2000;
+
+        function randomBetween(min, max) {
+            return min + Math.random() * (max - min);
+        }
+
+        function toHex2(x) {
+            const chex = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+            return chex[(x >>> 4) & 15] + chex[x & 15];
+        }
+
+        // Heat conduction matrix: weights for the cell itself and its 8 neighbors (3x3).
+        function getHcMatrix(w0 = 5.0, w1 = 0.5, w2 = 0.1) {
+            return [
+                [w2, w1, w2],
+                [w1, w0, w1],
+                [w2, w1, w2],
+            ]
+        }
+
+        function drawRect(ctx, x, y, world, fillColor = "#000000", filled = true) {
+            ctx.fillStyle = "#f0f0f0";
+            ctx.fillRect(x + 0.5, y + 0.5, world.cellSize - 1, world.cellSize - 1);
+
+            const size = world.cellSize * 0.7;
+            const offset = (world.cellSize - size) / 2;
+
+            ctx.strokeStyle = fillColor;
+            if (filled) {
+                ctx.fillStyle = fillColor;
+                ctx.fillRect(x + offset, y + offset, size, size);
+            } else {
+                ctx.lineWidth = 2;
+                ctx.strokeRect(x + offset, y + offset, size, size);
+                ctx.lineWidth = 1;
+            }
+        }
+
+
+        // Cell type classes
+        class Cell {
+            constructor(type) {
+                this.type = type;
+                this.id = -1;
+                this.col = -1;
+                this.row = -1;
+                this.tempCoef = null;
+            }
+
+            adjustTempA(world, col, row) {
+                if (!this.tempCoef) return;
+
+                const tc = this.tempCoef.tcA;
+                const tEq = this.tempCoef.tEqA;
+                world.adjustTemperature(col, row, tc, tEq);
+            }
+
+            adjustTempE(world, col, row) {
+                if (!this.tempCoef) return;
+
+                const tc = this.tempCoef.tcE;
+                const tEq = this.tempCoef.tEqE;
+                world.adjustTemperature(col, row, tc, tEq);
+            }
+
+            applyEffect(particle, world) {
+                // Override in subclass
+            }
+
+            draw(ctx, x, y, world) {
+                // Override in subclass
+            }
+
+            tick(dt, world) {
+                // Override in subclass if timed behavior is needed
+            }
+        }
+
+        class Absorber extends Cell {
+            constructor(probability = 0.5, tempCoef = null) {
+                super("absorber");
+                this.probability = probability;
+                this.tempCoef = tempCoef;
+            }
+
+            applyEffect(particle, world) {
+                if (Math.random() < this.probability) {
+                    particle.active = false;
+                    this.adjustTempA(world, this.col, this.row);
+                }
+            }
+
+            draw(cts, x, y, world) {
+                drawRect(ctx, x, y, world, "#000000", this.probability >= 0.5);
+            }
+        }
+
+        class ModeratorAbsorber extends Cell {
+            constructor(factor = 1.0, probability = 0.0, voidTemperature = Infinity, tempCoef = null) {
+                super("moderator");
+                this.factor = factor;
+                this.probability = probability;
+                this.voidTemperature = voidTemperature;
+                this.tempCoef = tempCoef;
+            }
+
+            applyEffect(particle, world) {
+                let temperature = world.temp[this.col][this.row];
+                // Only apply moderator/absorber effect if temperature is below voidTemperature threshold.
+                if (temperature < this.voidTemperature) {
+                    particle.setEnergy(particle.getEnergy() * this.factor);
+                    this.adjustTempE(world, this.col, this.row);
+
+                    if (Math.random() < this.probability) {
+                        particle.active = false;
+                        this.adjustTempA(world, this.col, this.row);
+                    }
+                }
+            }
+
+            draw(ctx, x, y, world) {
+                if (this.voidTemperature == Infinity) {
+                    drawRect(ctx, x, y, world, "#999999", this.probability >= 0.5);
+                }
+                else {
+                    let color;
+                    const temperature = world.temp[this.col][this.row];
+                    if (temperature < TEMP_ELEVATED) {
+                        color = "#add8e6";
+                    } else if (temperature >= TEMP_VOID) {
+                        color = "#ffffff";
+                    } else {
+                        // 8 shaes between #ffaaaa and #ff0000 over (TEMP_ELEVATED, TEMP_VOID]
+                        const band = Math.min(7, Math.floor((temperature - TEMP_ELEVATED) / (TEMP_VOID - TEMP_ELEVATED) * 8));
+                        const gb = Math.round();
+                        //const hex = gb.toString(16).padStart(2, "0");
+                        const hex = toHex2(gb);
+                        color = `#ff${hex}${hex}`;
+                    }
+                    ctx.fillStyle = color;
+                    ctx.fillRect(x + 0.5, y + 0.5, world.cellSize - 1, world.cellSize - 1);
+                }
+            }
+        }
+
+        class Reflector extends Cell {
+            constructor() {
+                super("reflector");
+            }
+
+            applyEffect(particle, world) {
+                const direction = particle.getDirection();
+                const mirrorY = (direction >= PI_OVER_4 && direction < PI_3_OVER_4) || (direction >= PI_5_OVER_4 && direction < PI_7_OVER_4);
+
+                if (mirrorY) {
+                    // Entered from top/bottom: mirror on Y axis.
+                    particle.vy *= -1;
+                } else {
+                    // Entered from left/right: mirror on X axis.
+                    particle.vx *= -1;
+                }
+            }
+
+            draw(ctx, x, y, world) {
+                drawRect(ctx, x, y, world, "#00aa00", true);
+            }
+        }
+
+        class Fuel extends Cell {
+            constructor(minEnergy = 0, maxEnergy = Infinity, minFactorEmit = 1, maxFactorEmit = 1.05, tempCoef = null) {
+                super("fuel");
+                this.minEnergy = minEnergy;
+                this.maxEnergy = maxEnergy;
+                this.minFactorEmit = minFactorEmit;
+                this.maxFactorEmit = maxFactorEmit;
+                this.tempCoef = tempCoef;
+            }
+
+            applyEffect(particle, world) {
+                const energy = particle.getEnergy();
+                const inEnergyWindow = energy > this.minEnergy && energy <= this.maxEnergy;
+
+                particle.setDirection(Math.random() * TWO_PI);
+                if (!inEnergyWindow) {
+                    return;
+                }
+
+                const angle1 = Math.random() * TWO_PI;
+                const angle2 = Math.random() * TWO_PI;
+
+                const minEnergy = this.minFactorEmit * this.minEnergy;
+                const maxEnergy = this.maxFactorEmit * this.maxEnergy;
+                const energy1 = randomBetween(minEnergy, maxEnergy);
+                const energy2 = randomBetween(minEnergy, maxEnergy);
+                const energy3 = randomBetween(minEnergy, maxEnergy);
+
+                world.addParticle({
+                    x: particle.x,
+                    y: particle.y,
+                    vx: Math.cos(angle1) * energy1,
+                    vy: Math.sin(angle1) * energy1,
+                    radius: particle.radius,
+                    lastCellId: particle.lastCellId,
+                });
+
+                world.addParticle({
+                    x: particle.x,
+                    y: particle.y,
+                    vx: Math.cos(angle1) * energy2,
+                    vy: Math.sin(angle1) * energy2,
+                    radius: particle.radius,
+                    lastCellId: particle.lastCellId,
+                });
+
+                particle.setEnergy(energy3);
+
+                this.adjustTempE(world, this.col, this.row);
+            }
+
+            draw(ctx, x, y, world) {
+                drawRect(ctx, x, y, world, "#ff9900", true);
+            }
+        }
+
+        class Emitter extends Cell {
+            constructor(
+                absorbEnteringParticle = true,
+                minIntervalSeconds = 0.5,
+                maxIntervalSeconds = 2,
+                minEnergy = 1,
+                maxEnergy = 5,
+                minDirection = 0,
+                maxDirection = TWO_PI,
+                maxCreatedParticles = Infinity,
+                tempCoef = null,
+            ) {
+                super("emitter");
+                this.absorbEnteringParticle = absorbEnteringParticle;
+                this.minIntervalSeconds = Math.min(minIntervalSeconds, maxIntervalSeconds);
+                this.maxIntervalSeconds = Math.max(minIntervalSeconds, maxIntervalSeconds);
+                this.minEnergy = Math.min(minEnergy, maxEnergy);
+                this.maxEnergy = Math.max(minEnergy, maxEnergy);
+                this.minDirection = Math.min(minDirection, maxDirection);
+                this.maxDirection = Math.max(minDirection, maxDirection);
+                this.maxCreatedParticles = maxCreatedParticles;
+                this.createdParticles = 0;
+                this.timeUntilNextEmission = randomBetween(
+                    this.minIntervalSeconds,
+                    this.maxIntervalSeconds
+                )
+                this.tempCoef = tempCoef;
+            }
+
+            applyEffect(particle, world) {
+                if (this.absorbEnteringParticle) {
+                    particle.active = false;
+                    this.adjustTempA(world, this.col, this.row);
+                }
+            }
+
+            createParticle(world, col, row) {
+                const energy = randomBetween(this.minEnergy, this.maxEnergy);
+                const direction = randomBetween(this.minDirection, this.maxDirection) % TWO_PI;
+                world.addParticle({
+                    x: col,
+                    y: row,
+                    vx: Math.cos(direction) * energy,
+                    vy: Math.sin(direction) * energy,
+                    lastCellId: this.id,
+                });
+                this.createdParticles += 1;
+                this.adjustTempE(world, col, row);
+            }
+
+            tick(dt, world, col, row) {
+                if (this.createdParticles >= this.maxCreatedParticles) {
+                    return;
+                }
+
+                this.timeUntilNextEmission -= dt;
+                while (
+                    this.timeUntilNextEmission <= 0 &&
+                    this.createdParticles < this.maxCreatedParticles
+                ) {
+                    this.createParticle(world, col, row);
+                    this.timeUntilNextEmission += randomBetween(
+                        this.minIntervalSeconds,
+                        this.maxIntervalSeconds
+                    );
+                }
+            }
+
+            draw(ctx, x, y, world) {
+                const canEmitParticles = this.createdParticles < this.maxCreatedParticles;
+                drawRect(ctx, x, y, world, "#ff0000", canEmitParticles);
+            }
+        }
+
+        class Particle {
+            constructor({ x, y, vx, vy, radius = 0.2, lastCellId = -1 }) {
+                this.x = x;
+                this.y = y;
+                this.vx = vx;
+                this.vy = vy;
+                this.radius = radius;
+                this.active = true;
+                this.lastCellId = lastCellId;
+            }
+
+            getEnergy() {
+                // Energy is proportional to the speed (magnitude of the velocity vector).
+                return Math.sqrt(this.vx ** 2 + this.vy ** 2);
+            }
+
+            getDirection() {
+                // atan2 can return negative angles, convert to [0, TWO_PI) range
+                return (Math.atan2(this.vy, this.vx) + TWO_PI) % TWO_PI;
+            }
+
+            setEnergy(energy) {
+                const currentEnergy = this.getEnergy();
+                if (currentEnergy === 0) return;
+                const factor = energy / currentEnergy;
+                this.vx *= factor;
+                this.vy *= factor;
+            }
+
+            setDirection(angle) {
+                const energy = this.getEnergy();
+                this.vx = Math.cos(angle) * energy;
+                this.vy = Math.sin(angle) * energy;
+            }
+
+            update(dt, world) {
+                if (!this.active) {
+                    return;
+                }
+
+                this.x += this.vx * dt;
+                this.y += this.vy * dt;
+
+                // Check if particle reached a border
+                if (this.x <= 0 || this.x >= COLS - 1 || this.y <= 0 || this.y >= ROWS - 1) {
+                    this.active = false;
+                    return;
+                }
+
+                // Check interaction with the cell at current position
+                const col = Math.round(this.x);
+                const row = Math.round(this.y);
+
+                if (col >= 0 && col < COLS && row >= 0 && row < ROWS) {
+                    const cell = world.getCell(col, row);
+                    if (cell) {
+                        // Apply cell effect only if particle is still active and hasn't already interacted with this cell
+                        if (cell.id !== this.lastCellId) {
+                            this.lastCellId = cell.id;
+                            cell.applyEffect(this, world);
+                        }
+                    }
+                }
+            }
+        }
+
+        class GridWorld {
+            constructor(canvas) {
+                this.canvas = canvas;
+                this.ctx = canvas.getContext("2d");
+                this.particles = [];
+                this.numberOfParticles = 0;
+                this.grid = Array.from({ length: COLS }, () => Array(ROWS).fill(null));
+                this.temp = Array.from({ length: COLS }, () => Array(ROWS).fill(0));
+                this.cellSize = 10;
+                this.offsetX = 0;
+                this.offsetY = 0;
+                this.lastTime = performance.now();
+                this.heatConductionEnabled = false;
+                this.hcMatrix = getHcMatrix();
+                this.avgTemp = 0;
+                this.minTemp = Infinity;
+                this.maxTemp = -Infinity;
+
+                this.handleResize = this.handleResize.bind(this);
+                this.loop = this.loop.bind(this);
+
+                window.addEventListener("resize", this.handleResize);
+                this.handleResize();
+                requestAnimationFrame(this.loop);
+            }
+
+            addParticle(config) {
+                this.particles.push(new Particle(config));
+            }
+
+            setCell(col, row, cell) {
+                if (col < 0 || col >= COLS || row < 0 || row >= ROWS) {
+                    throw new RangeError(
+                        `Cell coordinates out of bounds: (${col}, ${row}), grid is ${COLS}x${ROWS}`
+                    );
+                }
+
+                cell.id = row * COLS + col; // Unique ID for cell based on its position
+                cell.col = col;
+                cell.row = row;
+                this.grid[col][row] = cell;
+            }
+
+            getCell(col, row) {
+                if (col >= 0 && col < COLS && row >= 0 && row < ROWS) {
+                    return this.grid[col][row];
+                }
+                return null;
+            }
+
+            fillGrid(cellFactory) {
+                for (let col = 0; col < COLS; col += 1) {
+                    for (let row = 0; row < ROWS; row += 1) {
+                        this.setCell(col, row, cellFactory());
+                    }
+                }
+            }
+
+            setGridRect(col, row, width, height, cellFactory, fill = false) {
+                if (fill) {
+                    for (let coli = 0; coli < width; ++coli) {
+                        for (let rowi = 0; rowi < height; ++rowi) {
+                            this.setCell(col + coli, row + rowi, cellFactory());
+                        }
+                    }
+                }
+                else {
+                    for (let coli = 0; coli < width; ++coli) {
+                        this.setCell(col + coli, row, cellFactory());
+                        this.setCell(col + coli, row + height - 1, cellFactory());
+                    }
+                    for (let rowi = 0; rowi < height; ++rowi) {
+                        this.setCell(col, row + rowi, cellFactory());
+                        this.setCell(col + width - 1, row + rowi, cellFactory());
+                    }
+                }
+            }
+
+            setGridRectInterleaved(col, row, width, height, inter, cellFactory) {
+                for (let ii = 0; ii < width * height; ++ii) {
+                    this.setCell(col + inter * (ii % width)
+                        , row + inter * Math.floor(ii / height)
+                        , cellFactory());
+                }
+            }
+
+            setTemp(temp = TEMP_NORMAL, heatConductionEnabled = true) {
+                for (let col = 0; col < COLS; col += 1) {
+                    for (let row = 0; row < ROWS; row += 1) {
+                        this.temp[col][row] = temp;
+                    }
+                }
+                this.temp[col][row] = temp;
+            }
+
+            handleResize() {
+                this.canvas.width = window.innerWidth;
+                this.canvas.height = window.innerHeight;
+
+                this.cellSize = Math.floor(
+                    Math.min(this.canvas.width / COLS, this.canvas.height / ROWS)
+                );
+
+                const gridWidth = this.cellSize * COLS;
+                const gridHeight = this.cellSize * ROWS;
+
+                this.offsetX = Math.floor((this.canvas.width - gridWidth) / 2);
+                this.offsetY = Math.floor((this.canvas.height - gridHeight) / 2);
+            }
+
+            drawGrid() {
+                const { ctx } = this;
+
+                ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+
+                ctx.strokeStyle = getComputedStyle(document.documentElement)
+                    .getPropertyValue("--grid")
+                    .trim() || "#b5b5b5";
+                ctx.lineWidth = 1;
+
+                for (let row = 0; row < ROWS; row += 1) {
+                    for (let col = 0; col < COLS; col += 1) {
+                        const x = this.offsetX + col * this.cellSize;
+                        const y = this.offsetY + row * this.cellSize;
+
+                        const cell = this.getCell(col, row);
+                        if (cell) {
+                            cell.draw(ctx, x, y, this, col, row);
+                        } else {
+                            ctx.strokeStyle = 
+                                getComputedStyle(document.documentElement)
+                                    .getPropertyValue("--grid")
+                                    .trim() || "#b5b5b5";
+                            ctx.strokeRect(x + 0.5, y + 0.5, this.cellSize, this.cellSize);
+                        }
+                    }
+                }
+            }
+
+            drawParticles() {
+                const { ctx } = this;
+                ctx.fillStyle = getComputedStyle(document.documentElement)
+                    .getPropertyValue("--body")
+                    .trim() || "#111";
+
+                for (const particle of this.particles) {
+                    // Skip inactive prticles (they will be removed in the next udate)
+                    if (!particle.active) {
+                        continue;
+                    }
+
+                    const centerX = this.offsetX + (particle.x + 0.5) * this.cellSize;
+                    const centerY = this.offsetY + (particle.y + 0.5) * this.cellSize;
+
+                    ctx.beginPath();
+                    ctx.arc(centerX, centerY, particle.radius * this.cellSize, 0, TWO_PI);
+                    ctx.fill();
+                }
+            }
+
+            drawStats(halted = false) {
+                const { ctx } = this;
+                ctx.fillStyle = "#111111";
+                ctx.font = "12px sans-serif";
+
+                let haltText = "";
+                if (halted) {
+                    haltText = `  ⚠️ Count exceeded ${MAX_PARTICLES}. Simulation paused.`;
+                }
+
+                ctx.fillText(`P: ${this.numberOfParticles}${haltText}`,
+                    10, this.canvas.height - 25);
+                ctx.fillText(`tAv: ${this.avgTemp.toFixed(2)} tMn: ${this.minTemp.toFixed(2)} tMx: ${this.maxTemp.toFixed(2)}`,
+                    10, this.canvas.height - 10);
+            }
+
+            adjustTemperature(col, row, tc, tEq) {
+                if (!tc) return;
+
+                const temp = this.temp[col][row];
+                if (tc < 1) {
+                    this.temp[col][row] = Math.max(tEq, tc * temp);
+                } 
+                else if (tc > 1) {
+                    this.temp[col][row] = Math.min(tEq, tc * temp);
+                }
+            }
+
+            updateHeatConduction() {
+                if (!this.heatConductionEnabled) {
+                    return;
+                }
+
+                const nextTemp = Array.from({ legth: COLS }, () => Array(ROWS).fill(0));
+
+                for (let row = 0; row < ROWS; row += 1) {
+                    for (let col = 0; col < COLS; col += 1) {
+                        let weightSum = 0;
+                        let weightTotal = 0;
+
+                        for (let dy = -1; dy <= 1; dy += 1) {
+                            for (let dx = -1; col <= 1; dx += 1) {
+                                const nCol = col + dx;
+                                const nRow = row + dy;
+                                if (nCol < 0 || nCol >= COLS || nRow < 0 || nRow >= ROWS) {
+                                    continue;
+                                }
+
+                                const weight = this.hcMatrix[dy + 1][dx + 1];
+                                weightedSum += this.temp[nCol][nRow] * weight;
+                                weightTotal += weight;
+                            }
+                        }
+
+                        nextTemp[col][row] = weightTotal > 0 ? weightedSum / weightTotal : this.temp[col][row];
+                    }
+                }
+
+                this.temp = nextTemp;
+            }
+
+            updateTemperatureStats() {
+                let totalTemp = 0;
+                for (let col = 0; col < COLS; col += 1) {
+                    for (let row = 0; row < ROWS; row += 1) {
+                        const temp = this.temp[col][row];
+                        totalTemp += temp;
+                        this.minTemp = Math.min(this.minTemp, temp);
+                        this.maxTemp = Math.max(this.maxTemp, temp);
+                    }
+                }
+                this.avgTemp = totalTemp / (COLS * ROWS);
+            }
+
+            update(dt) {
+                for (let col = 0; col < COLS; col += 1) {
+                    for (let row = 0; row < ROWS; row += 1) {
+                        const cell = this.grid[col][row];
+                        if (!cell) {
+                            continue;
+                        }
+
+                        // Adjust temperature based on cell's tempCoef 0 if defined.
+                        if (cell.tempCoef) {
+                            const tc = cell.tempCoef.tc0;
+                            const tEq = cell.tempCoef.tEq0;
+                            this.adjustTemperature(col, row, tc, tEq);
+                        }
+
+                        cell.tick(dt, this, col, row);
+                    }
+                    this.numberOfParticles = this.particles.length;
+                }
+
+                for (const particle of this.particles) {
+                    particle.update(dt, this);
+                }
+
+                this.particles = this.particles.filter((particle) => particle.active);
+            }
+
+            loop(now) {
+                const dt = Math.min((now - this.lastTime) / 1000, 0.1);
+                this.lastTime = now;
+
+                this.update(dt);
+                this.updateHeatConduction();
+                this.updateTemperatureStats();
+                this.drawGrid();
+                this.drawParticles();
+
+                const halted = this.numberOfParticles > MAX_PARTICLES;
+                this.drawStats(halted);
+
+                if (!halted) {
+                    requestAnimationFrame(this.loop);
+                }
+            }
+        }
+
+        const world = new GridWorld(document.getElementById("stage"));
+
+        function testCore() {
+            world.setGridRect(2, 2, 11, 11, function() { return new Reflector(); });
+            world.setGridRectInterleaved(5, 5, 3, 3, 2, function() { return new Fuel(5.0, 5.5) });
+            world.setCell(3, 7, new Emitter(false, 0.5, 1.0, 5, 6, 0, TWO_PI, 20));
+        }
+        testCore();
+
+        // For quick console access in the browser devtools.
+        window.world = world;
+    </script>
+</body>
+</html>
